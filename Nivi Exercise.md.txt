@@ -1,0 +1,191 @@
+# Morgan Health AE Exercise: Chronic Conditions Mart
+
+## Overview
+
+This dbt project cleans five messy healthcare sources in a staging layer, builds reusable intermediate
+models, and delivers two marts for data scientists: `fct_diagnoses`, with one row per member, service
+date and diagnosis code (User Story 1), and `fct_diabetes`, which identifies members with Type II diabetes
+month over month from claims, pharmacy fills and HbA1c results (User Story 2).
+
+## Getting started
+
+Requires **Python 3.11+** (`pandas==3.0.0` won't install on older versions). `requirements.txt` also pins
+**dbt Core 1.12.8**, the version this project was tested with (the starter project only pinned the
+adapter).
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+dbt deps
+dbt build
+```
+
+`dbt build` runs end to end: 95 passed, 10 warnings, 0 errors (warnings explained below). Developed with
+dbt Fusion 2.0 and verified with dbt Core 1.12.8; both produce the same results.
+
+## Project structure
+
+| Layer | Models | Purpose |
+|---|---|---|
+| Staging (views) | `stg_sample_data__eligibility`, `__med_claims`, `__pharmacy_claims`, `__biometrics`, `__reference` | One per seed: cast, trim, standardize member IDs, flag bad values |
+| Intermediate (views) | `int_eligibility__deduped` | One row per member-month; removes exact duplicates only |
+| | `int_members__months` | Member months: monthly eligibility and most recently known demographics, shared by both marts |
+| | `int_med_claims__diagnoses_unpivoted` | One row per claim per diagnosis position, with validity flags |
+| | `int_reference__clinical_thresholds_parsed` | Parses threshold text (`HbA1c >= 6.5%`) into numeric bounds |
+| | `int_reference__condition_criteria` | Tags which reference rows define Type II diabetes |
+| | `int_diabetes__evidence_unioned` | Claims, fills and screenings that meet a diabetes criterion |
+| Marts (tables) | **`fct_diagnoses`** | **User Story 1:** one row per member, service date and diagnosis code |
+| | **`fct_diabetes`** | **User Story 2:** one row per member and month with Type II diabetes |
+
+Shared pieces: `normalize_member_id` macro, `matches_regex` generic test, and the `member_id_pattern` and
+`icd10_pattern` vars in `dbt_project.yml`.
+
+### Model DAG
+
+```mermaid
+flowchart LR
+    subgraph seeds[Seeds]
+        s_elig[sample_data__eligibility]
+        s_med[sample_data__med_claims]
+        s_rx[sample_data__pharmacy_claims]
+        s_bio[sample_data__biometrics]
+        s_ref[sample_data__reference]
+    end
+
+    subgraph staging[Staging]
+        stg_elig[stg_sample_data__eligibility]
+        stg_med[stg_sample_data__med_claims]
+        stg_rx[stg_sample_data__pharmacy_claims]
+        stg_bio[stg_sample_data__biometrics]
+        stg_ref[stg_sample_data__reference]
+    end
+
+    subgraph intermediate[Intermediate]
+        int_elig[int_eligibility__deduped]
+        int_mm[int_members__months]
+        int_dx[int_med_claims__diagnoses_unpivoted]
+        int_thr[int_reference__clinical_thresholds_parsed]
+        int_crit[int_reference__condition_criteria]
+        int_ev[int_diabetes__evidence_unioned]
+    end
+
+    subgraph marts[Marts]
+        fct_dx[fct_diagnoses<br/>User Story 1]
+        fct_dm[fct_diabetes<br/>User Story 2]
+    end
+
+    s_elig --> stg_elig
+    s_med --> stg_med
+    s_rx --> stg_rx
+    s_bio --> stg_bio
+    s_ref --> stg_ref
+
+    stg_elig --> int_elig
+    int_elig --> int_mm
+    stg_med --> int_mm
+    stg_rx --> int_mm
+    stg_bio --> int_mm
+    stg_med --> int_dx
+    stg_ref --> int_thr
+    stg_ref --> int_crit
+    int_thr --> int_crit
+    int_dx --> int_ev
+    stg_rx --> int_ev
+    stg_bio --> int_ev
+    int_crit --> int_ev
+
+    int_dx --> fct_dx
+    int_mm --> fct_dx
+    int_crit --> fct_dx
+    int_ev --> fct_dm
+    int_mm --> fct_dm
+```
+
+## Key assumptions and decisions
+
+**Data handling**
+- **Seeds load as text** (`seeds/seeds.yml`); staging casts with `try_cast` / `try_strptime`, so bad values
+  become null and are caught by tests instead of failing the load.
+- **Flag, don't remove:** data-quality tests on staging are `warn`. Rows the marts exclude stay, flagged,
+  in the intermediate models.
+- **Renames happen in staging**, only for abbreviations and consistency: `dt_of_first_service` →
+  `service_date`, `paid_amt` → `paid_amount`, `therapeutic_class_code_dtl` →
+  `therapeutic_class_code_detail` (the doc's name), `diagnosis_code_principle` → `diagnosis_code`.
+- **Member IDs** are normalized to `MBR_` + exactly 5 digits (eligibility stores bare numbers).
+- **HbA1c and BMI aren't rounded** (`double`), so e.g. 6.45 can't round up across the 6.5 threshold.
+- **Duplicate eligibility rows** are removed with `select distinct`, so only identical rows collapse; a
+  member-month whose rows disagree fails a uniqueness test instead of being silently resolved. Ideally the
+  source would be fixed.
+
+**User Story 1 (`fct_diagnoses`)**
+- All three diagnosis positions; `is_principal_diagnosis` is true if principal on any claim that day.
+- Invalid ICD-10 codes (`AAA`/`BBB`/`CCC`) and the `12/31/9999` placeholder date are excluded.
+- `paid_amount` is left out: it's claim-level and would double-count across codes.
+- Each row carries a single `claim_id`. This assumes a member never has two claims with the same code on
+  the same day (true in the sample data); the uniqueness test on member, date and code enforces it. If
+  duplicates appear, the plan is to aggregate instead: a `claim_count` and a list of claim IDs per row.
+
+**User Story 2 (`fct_diabetes`)**
+- Diabetic = ICD-10 code starting E11 (any position) **or** therapeutic class 98 **or** HbA1c >= 6.5. Codes,
+  class and threshold come from the reference table via `int_reference__condition_criteria`.
+- **`E11*` is treated as a prefix wildcard** (any code starting with E11). The source doesn't define `*`,
+  but the row's description is "Any Type 2 diabetes code", User Story 2 says "starting with E11", and `*`
+  isn't a valid ICD-10 character. Staging turns it into a `LIKE` pattern (`E11*` → `E11%`).
+- **Diagnosis month** = first month with any evidence. The condition is chronic, so the member then has a
+  row for every later month they were eligible or had evidence (`is_diagnosed_this_month`,
+  `months_since_diagnosis`).
+- `Child or Other dependent` members are excluded. Members with no eligibility at all (`MBR_00016`) are
+  kept with null demographics.
+
+**Both marts**
+- Months without eligibility are kept and flagged (`is_eligible_at_service` / `is_eligible_in_month`).
+- Demographics come from `int_members__months`: the member's most recently known values as of the month (`member_attributes_month`);
+  they may be out of date when the member wasn't eligible. There's no birth date, so age can't be
+  recalculated; `is_age_valid` flags implausible ages.
+- Each mart keeps a `condition` column or criteria lookup, so the design extends to other chronic
+  conditions by tagging more rows in `int_reference__condition_criteria` and renaming to generic names.
+
+## Design choices and trade-offs
+
+- **Scoped to Type II diabetes, built to extend.** The marts cover only Type II diabetes, but the condition
+  criteria and evidence models are written generically, so other chronic conditions can be added without a
+  redesign.
+- **Generic tests over custom SQL tests.** Where a built-in or `dbt_utils` test answered the same question as
+  a custom test, the simpler one was kept. 
+- **Flag rather than remove.** Invalid codes, placeholder dates and non-eligible months stay visible with
+  flags instead of being deleted, so every record remains traceable.
+- **Most recently known demographics.** When a member isn't eligible in a given month, their member type, age
+  and gender fall back to the most recent known values. That keeps rows complete, but some values may be out
+  of date.
+
+## Test warnings (source data issues)
+
+| Test | Cause | Handling |
+|---|---|---|
+| med_claims `service_date` not in the future | `CLM_MED_00000` dated `12/31/9999` | Kept in staging; flagged `has_valid_service_date = false` in `int_med_claims__diagnoses_unpivoted`; excluded from `fct_diagnoses` and from diabetes evidence |
+| med_claims ICD-10 format (3 code columns) | `AAA` / `BBB` / `CCC` on `CLM_MED_00000` | Kept in staging; flagged `is_valid_icd10 = false` in `int_med_claims__diagnoses_unpivoted`; excluded from `fct_diagnoses` and from diabetes evidence |
+| `member_id` exists in eligibility (staging med_claims, `fct_diagnoses`, `fct_diabetes`) | `MBR_00016` has claims but no eligibility | Kept in both marts with null demographics and the eligibility flag set to false; still identified as diabetic, since they can't be confirmed as a dependent |
+| eligibility `age` 0–120 | `MBR_00011` reported as 150 | Age kept as reported; flagged `is_age_valid = false`, which is carried into both marts |
+| eligibility unique member + date | `MBR_00001` has a duplicate March 2024 row | Identical duplicate removed in `int_eligibility__deduped` (`select distinct`); a duplicate with conflicting data would fail the build instead |
+| biometrics `hba1c` not null | `BIO_00012` has a blank HbA1c | Stays null; the screening can't count as diabetes evidence (the member is still identified if other evidence exists) |
+
+Biometric plausibility ranges (HbA1c 3–20, BMI 10–100, systolic 70–250, diastolic 40–150, LDL 20–400) are
+my initial assumptions, set to `warn`; the right thresholds should be agreed with the data scientists.
+
+## Testing approach
+
+- Generic and `dbt_utils` tests on every layer, plus a custom `matches_regex` generic test. Tests that the
+  model's own SQL guarantees (a filter, `coalesce`, or value derived in the same `select`) were removed;
+  grain and primary-key tests are kept to guard against fan-out.
+- One unit test, `test_clinical_threshold_parsing`, for the free-text threshold parsing (the most
+  logic-heavy code). Two custom singular tests were replaced by simpler generic tests: a uniqueness test
+  on the deduped eligibility, and uniqueness plus `accepted_values` on the diabetes criteria (a missing
+  criterion isn't tested, since the reference seed is static).
+
+## Sources
+
+- **ICD-10-CM code format** (`icd10_pattern`): the "Structure and Format" section of the
+  [About ICD-10-CM Coding Guide](https://www.unboundmedicine.com/icd/view/ICD-10-CM/860000/all/About_ICD_10_CM_Coding_Guide)
+  (Unbound Medicine, ICD-10-CM 2027): 1st character a letter except "U", 2nd a digit, 3rd–7th letters or
+  digits, decimal after the 3rd. U codes (e.g. U07.1) are therefore flagged as invalid; none occur in the
+  sample data.
